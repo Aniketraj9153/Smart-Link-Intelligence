@@ -18,7 +18,6 @@ function exportToExcel() {
     }
 
     const qs = exportParams.toString();
-
     window.location.href = qs
         ? `/analytics-overview/export-excel?${qs}`
         : '/analytics-overview/export-excel';

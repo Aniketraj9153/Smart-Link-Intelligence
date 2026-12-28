@@ -72,8 +72,8 @@
                         </td>
                         <td>
                             <span
-                                class="badge bg-{{ 'warning' if user.membership_tier == 'elite_pro' else 'info' if user.membership_tier == 'elite' else 'secondary' }}">
-                                {{ user.membership_tier or 'free' }}
+                                class="badge bg-{{ 'warning' if user.effective_tier == 'elite_pro' else 'info' if user.effective_tier == 'elite' else 'secondary' }}">
+                                {{ user.effective_tier or 'free' }}
                             </span>
                         </td>
                         <td>
