@@ -153,6 +153,27 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
+    const clicksCanvas = document.getElementById('overviewDailyClicksChart');
+    if (clicksCanvas && window.dashboardData) {
+        const daily = window.dashboardData.dailyClicks;
+        new Chart(clicksCanvas, {
+            type: 'bar',
+            data: {
+                labels: daily.map(row => row.date),
+                datasets: [{ label: 'Clicks', data: daily.map(row => row.count), backgroundColor: '#2563eb' }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: {
+                    x: { title: { display: true, text: 'Dates with clicks (UTC)' } },
+                    y: { beginAtZero: true, ticks: { precision: 0 } }
+                }
+            }
+        });
+    }
+
     // Check if we're on the analytics page
     if (!window.analyticsData) {
         if (document.getElementById('attentionDecayChart')) {
@@ -594,7 +615,8 @@ document.addEventListener('DOMContentLoaded', function () {
     if (countryCtx) {
         try {
             const countryData = data.country || [];
-            console.log('Rendering Country Chart with data:', countryData);
+            const totalVisitors = data.totals?.unique_visitors || 0;
+            const visitorShare = count => totalVisitors > 0 ? count * 100 / totalVisitors : 0;
 
             const labels = countryData.length > 0
                 ? countryData.map(c => c.country || 'Unknown')
@@ -640,8 +662,7 @@ document.addEventListener('DOMContentLoaded', function () {
                             callbacks: {
                                 label: function (context) {
                                     if (countryData.length === 0) return 'No country data yet';
-                                    const total = context.dataset.data.reduce((a, b) => a + b, 0);
-                                    const percentage = ((context.parsed * 100) / total).toFixed(1);
+                                    const percentage = visitorShare(context.parsed).toFixed(1);
                                     return context.label + ': ' + context.parsed + ' (' + percentage + '%)';
                                 }
                             }
@@ -656,10 +677,9 @@ document.addEventListener('DOMContentLoaded', function () {
             // Iterate and Populate Table
             if (countryTableBody) {
                 if (countryData.length > 0) {
-                    const totalVisitors = ((data.totals || {}).unique_visitors) || chartData.reduce((a, b) => a + b, 0) || 1;
                     const rows = countryData.slice(0, 10).map(item => {
                         const tr = document.createElement('tr');
-                        const pct_calc = Math.round((item.count * 100) / totalVisitors);
+                        const pct_calc = Math.round(visitorShare(item.count));
 
                         const countryTd = document.createElement('td');
                         countryTd.className = 'ps-2';

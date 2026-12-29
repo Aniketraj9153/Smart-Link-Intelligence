@@ -10,7 +10,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import datetime, timezone
+from html.parser import HTMLParser
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from flask import template_rendered
 
 if not hasattr(hashlib, "scrypt"):
     hashlib.scrypt = lambda password, *, salt, n, r, p, maxmem=0, dklen=64: hashlib.pbkdf2_hmac(
@@ -127,6 +133,119 @@ class LinkClickAnalyticsCsvExportTests(unittest.TestCase):
         return raw_text, list(csv.reader(io.StringIO(raw_text, newline="")))
 
     # -- Core CSV export behavior -------------------------------------------
+
+    def test_date_filter_parity_across_detail_and_all_three_export_formats(self):
+        link_id = self._add_link(self.alice, "window")
+        for day in ("2025-01-01", "2025-01-02T00:00:00", "2025-01-03T23:59:59",
+                    "2025-01-04T00:00:00", "2024-11-10"):
+            self._add_visit(link_id, ts=day, browser=None)
+        self._login(self.alice)
+        cases = (
+            ({}, 0, 5),
+            ({"start": "2025-01-02", "end": "2025-01-03"}, 0, 2),
+            ({"start": "2024-10-01", "end": "2024-10-31"}, 0, 0),
+            ({"days": "7"}, 0, 4),
+            ({"days": "30"}, 0, 4),
+            ({"days": "90"}, 0, 5),
+            ({"start": "2024-11-01", "end": "2025-01-03"}, 2, 1),
+        )
+        for args, retention, expected in cases:
+            with closing(self._conn()) as conn:
+                conn.execute("UPDATE user_preferences SET analytics_retention = ? WHERE user_id = ?",
+                             (retention, self.alice))
+                conn.commit()
+            with self.subTest(args=args, retention=retention), patch.object(
+                links_module, "utcnow", return_value=datetime(2025, 1, 5)
+            ), patch.object(database, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2025, 1, 5, tzinfo=timezone.utc)
+                totals = {}
+
+                def capture(sender, template, context, **extra):
+                    totals.update(context["totals"])
+
+                with template_rendered.connected_to(capture, self.flask_app):
+                    detail = self.client.get("/links/window", query_string=args)
+                with self.subTest(format="detail"):
+                    self.assertEqual(detail.status_code, 200)
+                    self.assertEqual(totals["total"], expected)
+                    self.assertEqual(totals["unique_visitors"], 1 if expected else 0)
+
+                summary = self.client.get("/links/window/csv", query_string=dict(args, tz="visitor"))
+                with self.subTest(format="summary CSV"):
+                    self.assertEqual(summary.status_code, 200)
+                    _, rows = self._parse_csv(summary)
+                    self.assertIn(["Summary", "Total Clicks", str(expected)], rows)
+                    hourly = [int(count) for category, _, count in rows
+                              if category == "Hourly (Visitor Local Time)"]
+                    self.assertEqual(sum(hourly), expected)
+
+                api = self.client.get("/api/links/window/export-csv", query_string=args)
+                with self.subTest(format="API CSV"):
+                    self.assertEqual(api.status_code, 200)
+                    self.assertEqual(len(self._parse_csv(api)[1]) - 1, expected)
+                excel = self.client.get("/links/window/export-excel", query_string=args)
+                with self.subTest(format="Excel"):
+                    self.assertEqual(excel.status_code, 200)
+                    self.assertIn("application/vnd.ms-excel", excel.content_type)
+                    self.assertIn(f"Total Records: {expected}</p>", excel.get_data(as_text=True))
+
+    def test_overview_renders_retained_clicks_and_unique_visitors(self):
+        link_id = self._add_link(self.alice, "window")
+        self._add_visit(link_id, ts="2025-01-01T12:00:00")
+        self._add_visit(link_id, ts="2025-01-03T12:00:00")
+        self._add_visit(link_id, ts="2025-01-03T13:00:00")
+        self._login(self.alice)
+        with patch.object(database, "retention_cutoff", return_value="2025-01-02 00:00:00"):
+            response = self.client.get("/analytics-overview?sort=clicks")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertRegex(html, r">1</h4>\s*<small>Unique Visitors</small>")
+        self.assertIn("<th>Clicks</th>", html)
+        self.assertRegex(html, r">window</code>\s*</td>\s*<td>2</td>")
+        self.assertIn('id="overviewDailyClicksChart"', html)
+        self.assertIn('/analytics-overview/export-csv', html)
+
+    def test_detail_download_links_keep_the_selected_range_and_csv_timezone(self):
+        self._add_link(self.alice, "window")
+        self._login(self.alice)
+        expected_paths = {"/links/window/csv", "/api/links/window/export-csv",
+                          "/links/window/export-excel"}
+        for active in ({"days": "30"}, {"start": "2025-01-02", "end": "2025-01-03"}):
+            with self.subTest(active=active):
+                urls = {}
+
+                class DownloadLinks(HTMLParser):
+                    def handle_starttag(self, tag, attrs):
+                        for name, value in attrs:
+                            if name in ("href", "data-export-url") and value:
+                                target = urlsplit(value)
+                                if target.path in expected_paths:
+                                    urls[target.path] = parse_qs(target.query)
+
+                response = self.client.get("/links/window", query_string=dict(active, tz="visitor"))
+                self.assertEqual(response.status_code, 200)
+                DownloadLinks().feed(response.get_data(as_text=True))
+                self.assertEqual(urls.keys(), expected_paths)
+                for path, query in urls.items():
+                    with self.subTest(path=path):
+                        for key, value in active.items():
+                            self.assertEqual(query.get(key), [value])
+                        if path.endswith("/csv"):
+                            self.assertEqual(query.get("tz"), ["visitor"])
+
+    def test_invalid_date_windows_return_400_across_detail_and_exports(self):
+        self._add_link(self.alice, "window")
+        self._login(self.alice)
+        for path in ("/links/window", "/links/window/csv", "/api/links/window/export-csv",
+                     "/links/window/export-excel"):
+            for query in ("days=8", "days=", "days=seven", "start=2025-01-01",
+                          "end=2025-01-03", "start=2025-02-30&end=2025-03-01",
+                          "start=2025-01-03&end=2025-01-02",
+                          "days=7&start=2025-01-01&end=2025-01-03",
+                          "days=7&days=30", "start=20250101&end=2025-01-03",
+                          "start=2025-01-01&end=9999-12-31"):
+                with self.subTest(path=path, query=query):
+                    self.assertEqual(self.client.get(f"{path}?{query}").status_code, 400)
 
     def test_successful_csv_export_by_code_and_by_id(self):
         link_id = self._add_link(self.alice, "launch-2026")

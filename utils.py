@@ -478,6 +478,16 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def parse_visit_timestamp(value: str) -> datetime:
+    """Read stored ISO visit timestamps as naive UTC, including a trailing Z on Python 3.10."""
+    if isinstance(value, str) and value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    timestamp = datetime.fromisoformat(value)
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+    return timestamp
+
+
 def hash_value(value: str) -> str:
     """Hash a value using SHA256"""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -691,13 +701,17 @@ def evaluate_state(link_id: int, now: datetime, rules: dict = None) -> str:
     return "Active"
 
 
-def trust_score(link_id: int, cutoff=None) -> int:
+def trust_score(link_id: int, cutoff=None, *, visit_filter=None) -> int:
     """Calculate trust score for a link, optionally within retention."""
     clause = ""
     params = [link_id]
     if cutoff is not None:
         clause = " AND substr(replace(ts, 'T', ' '), 1, 19) >= ?"
         params.append(cutoff)
+    if visit_filter is not None:
+        visit_clause, visit_params = visit_filter
+        clause += visit_clause
+        params.extend(visit_params)
     metrics = query_db(
         """
         SELECT
@@ -725,7 +739,7 @@ def attention_decay(visits):
     # bucket by day to show drop-off
     buckets = {}
     for v in visits:
-        day = datetime.fromisoformat(v["ts"]).date().isoformat()
+        day = parse_visit_timestamp(v["ts"]).date().isoformat()
         buckets[day] = buckets.get(day, 0) + 1
     return [{"day": k, "count": buckets[k]} for k in sorted(buckets.keys())]
 
