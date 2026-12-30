@@ -614,8 +614,20 @@ def _link_paused_response(link):
     return None
 
 
+def _parse_utc_naive(value):
+    """Parse an ISO timestamp into naive UTC. Accepts Z and numeric offsets."""
+    if not value:
+        return None
+    return parse_visit_timestamp(str(value).strip())
+
+
+def _link_unavailable_response(reason):
+    """Show a public 410 page instead of sending anonymous visitors to login."""
+    return render_template("link_expired.html", reason=reason), 410
+
+
 def _link_expiry_response(link):
-    """Return a redirect response if the link has expired or hit its click cap, else None.
+    """Return a 410 response if the link has expired or hit its click cap, else None.
 
     Shared by redirect_link() and password_protected() so password-protected links
     expire exactly like regular links.
@@ -623,10 +635,9 @@ def _link_expiry_response(link):
     # Check Expiration
     if link["expires_at"]:
         try:
-            expires_at = datetime.fromisoformat(link["expires_at"])
-            if utcnow() > expires_at:
-                flash("This link has expired.", "warning")
-                return redirect(url_for("main.landing"))
+            expires_at = _parse_utc_naive(link["expires_at"])
+            if expires_at is not None and utcnow() > expires_at:
+                return _link_unavailable_response("This link has expired.")
         except ValueError:
             pass  # Invalid date format, ignore
 
@@ -638,8 +649,7 @@ def _link_expiry_response(link):
             [link["id"]], one=True,
         )["count"]
         if click_count >= max_clicks:
-            flash("This link has reached its click limit and has expired.", "warning")
-            return redirect(url_for("main.landing"))
+            return _link_unavailable_response("This link has reached its click limit and has expired.")
 
     return None
 
@@ -773,6 +783,9 @@ def redirect_link(code):
     if ddos_response is not None:
         return ddos_response
 
+    if link["state"] == "Inactive":
+        return _link_unavailable_response("This link is no longer active.")
+
     sess_id = ensure_session()
     user_agent = request.headers.get("User-Agent", "unknown")[:255]
     
@@ -888,8 +901,7 @@ def redirect_link(code):
         new_state = link["state"]
 
     if new_state == "Inactive":
-        flash("Link became inactive due to decay or abnormal behavior", "warning")
-        return redirect(url_for("main.index"))
+        return _link_unavailable_response("This link is no longer active.")
 
     # Return rich Open Graph preview for crawlers (WhatsApp, Telegram, Facebook, etc.) or preview mode
     if is_preview:
@@ -970,13 +982,11 @@ def show_ads(code):
     
     target_url = request.args.get('target')
     if not target_url:
-        flash("Invalid redirect target", "danger")
-        return redirect(url_for("main.index"))
+        return _link_unavailable_response("This link is unavailable.")
     
     link = query_db("SELECT * FROM links WHERE code = ?", [code], one=True)
     if not link:
-        flash("Link not found", "danger")
-        return redirect(url_for("main.index"))
+        abort(404)
 
     # A paused link must not continue through the ads interstitial (#61)
     paused_response = _link_paused_response(link)
@@ -986,8 +996,7 @@ def show_ads(code):
     # Prevent open redirects and reflected XSS by allowing only this link's
     # configured http(s) destinations (#18).
     if not _is_valid_http_url(target_url) or target_url not in _get_allowed_link_targets(link):
-        flash("Invalid redirect target", "danger")
-        return redirect(url_for("main.index"))
+        return _link_unavailable_response("This link is unavailable.")
 
     # Get active ads
     ads_data = query_db(
@@ -1080,6 +1089,9 @@ def password_protected(code):
         ddos_response = _ddos_protection_response(link, code, _link_owner(link))
         if ddos_response is not None:
             return ddos_response
+
+        if link["state"] == "Inactive":
+            return _link_unavailable_response("This link is no longer active.")
 
         if request.method == "POST":
             from rate_limiter import (
@@ -1208,8 +1220,7 @@ def password_protected(code):
                     new_state = link["state"]
 
                 if new_state == "Inactive":
-                    flash("Link became inactive due to decay or abnormal behavior", "warning")
-                    return redirect(url_for("main.index"))
+                    return _link_unavailable_response("This link is no longer active.")
 
                 flash("Password verified successfully!", "success")
                 
